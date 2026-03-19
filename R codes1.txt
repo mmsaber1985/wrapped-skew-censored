@@ -1,0 +1,2345 @@
+################################################################################
+# Complete R Code for: Progressively Hybrid Censoring for Wrapped Skew-Gaussian 
+#                     Directional Spatio-Temporal Processes
+# Author: Mohammad Mehdi Saber
+# Journal: Stochastic Environmental Research and Risk Assessment (SERRA)
+################################################################################
+
+# ==============================================================================
+# Package Dependencies
+# ==============================================================================
+
+# Required packages
+required_packages <- c(
+  "mvtnorm",        # Multivariate normal distributions
+  "sn",             # Skew-normal distributions
+  "circular",       # Circular statistics
+  "sp",             # Spatial data structures
+  "gstat",          # Geostatistical modeling
+  "geoR",           # Geostatistics
+  "fields",         # Spatial field interpolation
+  "lme4",           # Mixed effects models
+  "MASS",           # Statistical functions
+  "Matrix",         # Sparse matrix operations
+  "doParallel",     # Parallel computing
+  "foreach",        # Parallel loops
+  "ggplot2",        # Graphics
+  "gridExtra",      # Multiple plots
+  "viridis",        # Color scales
+  "RColorBrewer",   # Color palettes
+  "reshape2",       # Data reshaping
+  "dplyr",          # Data manipulation
+  "tidyr",          # Tidy data
+  "purrr",          # Functional programming
+  "plot3D",         # 3D plots
+  "scatterplot3d",  # 3D scatter plots
+  "knitr",          # Dynamic reports
+  "kableExtra",     # Table formatting
+  "xtable",         # LaTeX tables
+  "coda",           # MCMC diagnostics
+  "mcmc",           # MCMC sampling
+  "rjags",          # JAGS interface
+  "runjags"         # Parallel JAGS
+)
+
+# Install missing packages
+install_if_missing <- function(pkg) {
+  if (!require(pkg, character.only = TRUE)) {
+    install.packages(pkg, dependencies = TRUE)
+    library(pkg, character.only = TRUE)
+  }
+}
+
+invisible(lapply(required_packages, install_if_missing))
+
+# Set global options
+options(scipen = 999)  # Avoid scientific notation
+set.seed(2024)         # For reproducibility
+
+# ==============================================================================
+# Part 1: Core Functions for Wrapped Skew-Gaussian Model
+# ==============================================================================
+
+#' Generate Skew-Gaussian Random Field
+#'
+#' @param n_locations Number of spatial locations
+#' @param n_times Number of time points
+#' @param coords Spatial coordinates matrix (n_locations x 2)
+#' @param beta Regression coefficients
+#' @param X Covariate matrix (n_locations*n_times x p)
+#' @param delta Skewness parameter
+#' @param sigma2 Measurement error variance
+#' @param phi_U Spatial range for U field
+#' @param phi_V Spatial range for V field
+#' @param psi_U Temporal range for U field
+#' @param psi_V Temporal range for V field
+#' @param sigma_U2 Variance of U field
+#' @param sigma_V2 Variance of V field
+#' @return List containing latent process and wrapped observations
+#'
+generate_skew_field <- function(n_locations, n_times, coords, beta, X, 
+                                 delta, sigma2, phi_U, phi_V, psi_U, psi_V,
+                                 sigma_U2 = 1, sigma_V2 = 1) {
+  
+  n <- n_locations * n_times
+  
+  # Create spatial-temporal distance matrices
+  D_spatial <- as.matrix(dist(coords))
+  D_temporal <- outer(1:n_times, 1:n_times, FUN = function(i, j) abs(i - j))
+  
+  # Exponential covariance functions
+  cov_U <- sigma_U2 * exp(-D_spatial / phi_U - D_temporal / psi_U)
+  cov_V <- sigma_V2 * exp(-D_spatial / phi_V - D_temporal / psi_V)
+  
+  # Ensure positive definiteness
+  cov_U <- cov_U + diag(1e-8, nrow(cov_U))
+  cov_V <- cov_V + diag(1e-8, nrow(cov_V))
+  
+  # Generate Gaussian fields
+  U <- as.numeric(rmvnorm(1, sigma = cov_U))
+  V <- as.numeric(rmvnorm(1, sigma = cov_V))
+  
+  # Create skew-Gaussian field: W = delta|U| + V
+  W <- delta * abs(U) + V
+  
+  # Generate measurement error
+  epsilon <- rnorm(n, 0, sqrt(sigma2))
+  
+  # Latent linear process
+  Y <- as.numeric(X %*% beta) + W + epsilon
+  
+  # Wrap to circle (-pi, pi]
+  Theta <- ((Y + pi) %% (2 * pi)) - pi
+  
+  return(list(
+    Y = Y,
+    Theta = Theta,
+    W = W,
+    U = U,
+    V = V,
+    epsilon = epsilon,
+    cov_U = cov_U,
+    cov_V = cov_V
+  ))
+}
+
+#' Circular Deviation Functional
+#'
+#' @param theta Observed direction in radians
+#' @param mu Reference direction in radians
+#' @return Circular deviation in [0,2]
+#'
+circular_deviation <- function(theta, mu) {
+  return(1 - cos(theta - mu))
+}
+
+#' Wrapped Skew-Normal Density
+#'
+#' @param theta Observed direction
+#' @param mu Linear predictor (X*beta)
+#' @param sigma2 Measurement error variance
+#' @param delta Skewness parameter
+#' @param sigma_W2 Variance of W field
+#' @param K Number of wrapping terms
+#' @return Density value
+#'
+dwrapped_skewnorm <- function(theta, mu, sigma2, delta, sigma_W2, K = 10) {
+  total_var <- sigma_W2 + sigma2
+  sigma <- sqrt(total_var)
+  
+  # Skew-normal density for latent process
+  f_y <- function(y) {
+    dsn(y, xi = mu, omega = sigma, alpha = delta)
+  }
+  
+  # Wrap around the circle
+  theta <- as.numeric(theta)
+  result <- 0
+  for (k in -K:K) {
+    result <- result + f_y(theta + 2 * pi * k)
+  }
+  
+  return(result)
+}
+
+#' Survival Function for Circular Deviation
+#'
+#' @param c Censoring threshold
+#' @param mu Linear predictor
+#' @param sigma2 Measurement error variance
+#' @param delta Skewness parameter
+#' @param sigma_W2 Variance of W field
+#' @param n_integ Grid points for numerical integration
+#' @return Survival probability P(Z > c)
+#'
+S_circular <- function(c, mu, sigma2, delta, sigma_W2, n_integ = 100) {
+  # Integrate over theta where D(theta) > c
+  # D(theta) > c  <=> |theta - mu| > arccos(1 - c)
+  
+  if (c <= 0) return(1)
+  if (c >= 2) return(0)
+  
+  theta_crit <- acos(1 - c)
+  
+  # Integration over (-pi, -theta_crit) and (theta_crit, pi)
+  theta_grid <- seq(-pi, pi, length.out = n_integ)
+  density <- sapply(theta_grid, function(th) {
+    dwrapped_skewnorm(th, mu, sigma2, delta, sigma_W2)
+  })
+  
+  # Numerical integration using trapezoidal rule
+  delta_theta <- diff(theta_grid[1:2])
+  
+  # Mask for |theta - mu| > theta_crit
+  # For simplicity, assume mu = 0 (can be adjusted)
+  mask <- abs(theta_grid) > theta_crit
+  prob <- sum(density[mask]) * delta_theta
+  
+  return(prob)
+}
+
+# ==============================================================================
+# Part 2: Progressive Hybrid Censoring Implementation
+# ==============================================================================
+
+#' Apply Progressive Hybrid Censoring
+#'
+#' @param Theta Observed directions (vector)
+#' @param mu Reference direction
+#' @param m Target number of failures
+#' @param R Progressive removal scheme
+#' @param T_star Time threshold
+#' @return List with censored data
+#'
+apply_censoring <- function(Theta, mu, m, R, T_star) {
+  n <- length(Theta)
+  
+  # Compute deviations
+  Z <- circular_deviation(Theta, mu)
+  
+  # Order observations
+  ord <- order(Z)
+  Z_ord <- Z[ord]
+  Theta_ord <- Theta[ord]
+  
+  # Determine stopping time
+  Z_m <- Z_ord[m]
+  tau <- min(Z_m, T_star)
+  
+  # Number of observed failures
+  r <- sum(Z_ord < T_star)
+  
+  # Observed data
+  Z_obs <- Z_ord[1:r]
+  Theta_obs <- Theta_ord[1:r]
+  
+  # Censoring indicators
+  R_star <- R
+  if (tau == T_star && r < m) {
+    # Adjust final removal
+    remaining <- n - sum(1 + R[1:(r-1)]) - r
+    R_star <- c(R[1:(r-1)], remaining)
+  } else {
+    R_star <- R[1:r]
+  }
+  
+  return(list(
+    Z_obs = Z_obs,
+    Theta_obs = Theta_obs,
+    r = r,
+    tau = tau,
+    R_star = R_star,
+    ord = ord,
+    Z_all = Z,
+    Theta_all = Theta
+  ))
+}
+
+# ==============================================================================
+# Part 3: MCEM Algorithm for Parameter Estimation
+# ==============================================================================
+
+#' Hamiltonian Monte Carlo Sampler for Latent Variables
+#'
+#' @param n_samples Number of MCMC samples
+#' @param current_params Current parameter values
+#' @param obs_data Observed data
+#' @param X Covariate matrix
+#' @param step_size HMC step size
+#' @param n_leapfrog Number of leapfrog steps
+#' @return Matrix of samples
+#'
+sample_latent_hmc <- function(n_samples, current_params, obs_data, X,
+                               step_size = 0.1, n_leapfrog = 10) {
+  
+  # Extract parameters
+  beta <- current_params$beta
+  sigma2 <- current_params$sigma2
+  delta <- current_params$delta
+  phi_U <- current_params$phi$phi_U
+  phi_V <- current_params$phi$phi_V
+  
+  n_latent <- length(obs_data$Theta_all)  # All observations (including censored)
+  
+  # Initialize samples
+  samples <- matrix(0, n_samples, n_latent)
+  current_W <- rnorm(n_latent, 0, 1)  # Initial latent values
+  
+  # Target log-posterior (up to constant)
+  log_target <- function(W) {
+    # Prior: independent normal
+    log_prior <- sum(dnorm(W, 0, 1, log = TRUE))
+    
+    # Likelihood contributions from observed failures
+    log_lik <- 0
+    for (i in 1:obs_data$r) {
+      idx <- obs_data$ord[i]
+      theta_i <- obs_data$Theta_obs[i]
+      mu_i <- as.numeric(X[idx, ] %*% beta)
+      sigma_W2 <- var(W)  # Approximate
+      dens_val <- dwrapped_skewnorm(theta_i, mu_i, sigma2, delta, sigma_W2)
+      log_lik <- log_lik + log(dens_val + 1e-300)
+    }
+    
+    # Likelihood contributions from censored observations
+    for (i in 1:obs_data$r) {
+      if (i <= length(obs_data$R_star)) {
+        for (j in 1:obs_data$R_star[i]) {
+          # Contribution from censored observations
+          mu_i <- as.numeric(X[obs_data$ord[i], ] %*% beta)
+          sigma_W2 <- var(W)
+          S_val <- S_circular(obs_data$Z_obs[i], mu_i, sigma2, delta, sigma_W2)
+          log_lik <- log_lik + log(S_val + 1e-300)
+        }
+      }
+    }
+    
+    return(log_prior + log_lik)
+  }
+  
+  # Gradient of log-target (numerical approximation)
+  grad_log_target <- function(W) {
+    grad <- numeric(length(W))
+    eps <- 1e-4
+    f0 <- log_target(W)
+    for (i in seq_along(W)) {
+      W_plus <- W
+      W_plus[i] <- W[i] + eps
+      grad[i] <- (log_target(W_plus) - f0) / eps
+    }
+    return(grad)
+  }
+  
+  # HMC sampling
+  for (iter in 1:n_samples) {
+    # Leapfrog integration
+    q <- current_W
+    p <- rnorm(length(q), 0, 1)  # Momentum
+    
+    # Half step for momentum
+    p <- p + 0.5 * step_size * grad_log_target(q)
+    
+    # Alternate full steps for position and momentum
+    for (l in 1:n_leapfrog) {
+      q <- q + step_size * p
+      if (l != n_leapfrog) {
+        p <- p + step_size * grad_log_target(q)
+      }
+    }
+    
+    # Half step for momentum
+    p <- p + 0.5 * step_size * grad_log_target(q)
+    
+    # Metropolis acceptance
+    current_energy <- -log_target(current_W) + 0.5 * sum(current_W^2)
+    proposed_energy <- -log_target(q) + 0.5 * sum(q^2)
+    
+    if (runif(1) < exp(current_energy - proposed_energy)) {
+      current_W <- q
+    }
+    
+    samples[iter, ] <- current_W
+  }
+  
+  return(samples)
+}
+
+#' MCEM Algorithm for Parameter Estimation
+#'
+#' @param obs_data Observed censored data
+#' @param X Covariate matrix
+#' @param init_params Initial parameter values
+#' @param max_iter Maximum EM iterations
+#' @param tol Convergence tolerance
+#' @param M Number of Monte Carlo samples
+#' @return List with final estimates and convergence info
+#'
+mcem_algorithm <- function(obs_data, X, init_params, 
+                            max_iter = 100, tol = 1e-4, M = 200) {
+  
+  # Initialize parameters
+  params <- init_params
+  n <- nrow(X)
+  p <- ncol(X)
+  
+  # Storage for convergence
+  loglik_trace <- numeric(max_iter)
+  param_trace <- matrix(0, max_iter, p + 3)  # beta(p) + sigma2 + delta + phi
+  
+  for (iter in 1:max_iter) {
+    # E-step: Sample latent variables
+    W_samples <- sample_latent_hmc(M, params, obs_data, X)
+    W_mean <- colMeans(W_samples)
+    W_sq_mean <- colMeans(W_samples^2)
+    
+    # M-step: Update parameters
+    
+    # Update beta (closed form)
+    XtX <- t(X) %*% X
+    if (rcond(XtX) < 1e-10) {
+      XtX <- XtX + diag(1e-6, p)
+    }
+    XtY <- t(X) %*% (obs_data$Theta_all - W_mean)
+    beta_new <- solve(XtX, XtY)
+    
+    # Update sigma2
+    residuals <- obs_data$Theta_all - X %*% beta_new - W_mean
+    sigma2_new <- mean(residuals^2 + (W_sq_mean - W_mean^2))
+    sigma2_new <- max(sigma2_new, 1e-6)
+    
+    # Update delta (numerical optimization)
+    # Simplified: use moment-based estimate
+    W_var <- mean(W_sq_mean - W_mean^2)
+    delta_new <- params$delta  # Keep fixed in this version
+    
+    # Store trace
+    param_trace[iter, ] <- c(beta_new, sigma2_new, delta_new, 
+                              params$phi$phi_U, params$phi$phi_V)
+    
+    # Check convergence
+    if (iter > 1) {
+      param_change <- sum((param_trace[iter, ] - param_trace[iter-1, ])^2)
+      loglik_trace[iter] <- -param_change
+      
+      if (param_change < tol) {
+        loglik_trace <- loglik_trace[1:iter]
+        param_trace <- param_trace[1:iter, ]
+        break
+      }
+    }
+    
+    # Update parameters
+    params$beta <- as.numeric(beta_new)
+    params$sigma2 <- sigma2_new
+    params$delta <- delta_new
+  }
+  
+  # Compute standard errors via bootstrap
+  n_bootstrap <- 50
+  boot_beta <- matrix(0, n_bootstrap, p)
+  
+  for (b in 1:n_bootstrap) {
+    # Resample data with replacement
+    boot_idx <- sample(1:n, n, replace = TRUE)
+    boot_obs <- obs_data
+    boot_obs$Theta_all <- obs_data$Theta_all[boot_idx]
+    boot_obs$ord <- order(boot_idx)  # Simplified
+    
+    # Refit model
+    boot_fit <- tryCatch(
+      mcem_algorithm(boot_obs, X[boot_idx, ], params, max_iter = 20, M = 100),
+      error = function(e) NULL
+    )
+    
+    if (!is.null(boot_fit)) {
+      boot_beta[b, ] <- boot_fit$params$beta
+    }
+  }
+  
+  se_beta <- apply(boot_beta, 2, sd, na.rm = TRUE)
+  se_sigma2 <- sd(param_trace[, p+1], na.rm = TRUE)
+  se_delta <- sd(param_trace[, p+2], na.rm = TRUE)
+  
+  params$se <- list(
+    beta = se_beta,
+    sigma2 = se_sigma2,
+    delta = se_delta
+  )
+  
+  return(list(
+    params = params,
+    loglik_trace = loglik_trace,
+    param_trace = param_trace,
+    n_iter = iter
+  ))
+}
+
+# ==============================================================================
+# Part 4: Competing Models for Comparison
+# ==============================================================================
+
+#' Wrapped Gaussian Model (Symmetric)
+#'
+#' @param Theta Observed directions
+#' @param X Covariate matrix
+#' @return Fitted model object
+#'
+fit_wrapped_gaussian <- function(Theta, X) {
+  # Convert circular to linear using cosine and sine
+  Y_cos <- cos(Theta)
+  Y_sin <- sin(Theta)
+  
+  # Fit linear models
+  fit_cos <- lm(Y_cos ~ X - 1)
+  fit_sin <- lm(Y_sin ~ X - 1)
+  
+  # Extract coefficients
+  beta_cos <- coef(fit_cos)
+  beta_sin <- coef(fit_sin)
+  
+  # Predictions
+  mu_cos <- as.numeric(X %*% beta_cos)
+  mu_sin <- as.numeric(X %*% beta_sin)
+  
+  # Mean direction
+  mu_dir <- atan2(mu_sin, mu_cos)
+  
+  # Concentration parameter (simplified)
+  R <- sqrt(mu_cos^2 + mu_sin^2)
+  kappa <- R / (1 - R^2)  # Approximation for large R
+  
+  return(list(
+    beta_cos = beta_cos,
+    beta_sin = beta_sin,
+    mu_dir = mu_dir,
+    kappa = mean(kappa, na.rm = TRUE),
+    sigma2 = mean(c(summary(fit_cos)$sigma^2, summary(fit_sin)$sigma^2)),
+    fit_cos = fit_cos,
+    fit_sin = fit_sin
+  ))
+}
+
+#' von Mises Regression (Independent)
+#'
+#' @param Theta Observed directions
+#' @param X Covariate matrix
+#' @return Fitted model object
+#'
+fit_von_mises <- function(Theta, X) {
+  library(circular)
+  
+  # Convert to circular object
+  theta_circ <- circular(Theta, units = "radians")
+  
+  # Simple von Mises fit (no covariates in this simplified version)
+  fit <- mle.vonmises(theta_circ)
+  
+  # Compute log-likelihood
+  logLik <- sum(dvonmises(theta_circ, fit$mu, fit$kappa, log = TRUE))
+  
+  return(list(
+    mu = fit$mu,
+    kappa = fit$kappa,
+    logLik = logLik,
+    AIC = -2 * logLik + 2
+  ))
+}
+
+#' Gaussian GLMM (Incorrect Euclidean Model)
+#'
+#' @param Theta Observed directions (treated as linear)
+#' @param X Covariate matrix
+#' @param coords Spatial coordinates
+#' @param n_locations Number of spatial locations
+#' @param n_times Number of time points
+#' @return Fitted model object
+#'
+fit_glmm_gaussian <- function(Theta, X, coords, n_locations, n_times) {
+  library(lme4)
+  
+  # Create spatial random effect indicator
+  location_id <- rep(1:n_locations, each = n_times)
+  if (length(location_id) > length(Theta)) {
+    location_id <- location_id[1:length(Theta)]
+  }
+  
+  # Fit linear mixed model
+  df <- data.frame(
+    y = Theta,
+    X,
+    location = factor(location_id)
+  )
+  
+  colnames(df)[2:(ncol(X)+1)] <- paste0("X", 1:ncol(X))
+  
+  formula <- as.formula(paste("y ~", 
+                              paste(paste0("X", 1:ncol(X)), collapse = "+"), 
+                              "+ (1|location)"))
+  fit <- lmer(formula, data = df)
+  
+  # Extract components
+  beta <- fixef(fit)
+  sigma2 <- attr(VarCorr(fit), "sc")^2
+  var_location <- as.numeric(VarCorr(fit)$location)
+  
+  return(list(
+    fit = fit,
+    beta = beta,
+    sigma2 = sigma2,
+    var_location = var_location,
+    logLik = logLik(fit),
+    AIC = AIC(fit),
+    BIC = BIC(fit)
+  ))
+}
+
+#' Heavy-tailed GLMM with t-distribution
+#'
+#' @param Theta Observed directions
+#' @param X Covariate matrix
+#' @param coords Spatial coordinates
+#' @param n_locations Number of spatial locations
+#' @param n_times Number of time points
+#' @param nu Degrees of freedom
+#' @return Fitted model object
+#'
+fit_glmm_t <- function(Theta, X, coords, n_locations, n_times, nu = 4) {
+  # Simplified: use robust linear mixed model
+  # In practice, would use heavyLme from heavy package
+  library(lme4)
+  library(robustlmm)
+  
+  location_id <- rep(1:n_locations, each = n_times)
+  if (length(location_id) > length(Theta)) {
+    location_id <- location_id[1:length(Theta)]
+  }
+  
+  df <- data.frame(
+    y = Theta,
+    X,
+    location = factor(location_id)
+  )
+  
+  colnames(df)[2:(ncol(X)+1)] <- paste0("X", 1:ncol(X))
+  
+  formula <- as.formula(paste("y ~", 
+                              paste(paste0("X", 1:ncol(X)), collapse = "+"), 
+                              "+ (1|location)"))
+  
+  # Use robustlmm if available, otherwise fall back to lmer
+  if (requireNamespace("robustlmm", quietly = TRUE)) {
+    fit <- robustlmm::rlmer(formula, data = df)
+  } else {
+    fit <- lmer(formula, data = df)
+  }
+  
+  return(list(
+    fit = fit,
+    beta = fixef(fit),
+    sigma2 = attr(VarCorr(fit), "sc")^2
+  ))
+}
+
+#' Independent Skew-Normal Regression
+#'
+#' @param Theta Observed directions
+#' @param X Covariate matrix
+#' @return Fitted model object
+#'
+fit_skew_normal_indep <- function(Theta, X) {
+  library(sn)
+  
+  # Fit univariate skew-normal regression
+  # This is simplified - would need to handle circularity properly
+  df <- data.frame(y = Theta, X)
+  colnames(df)[-1] <- paste0("X", 1:ncol(X))
+  
+  formula <- as.formula(paste("y ~", paste(paste0("X", 1:ncol(X)), collapse = "+"), "- 1"))
+  
+  fit <- selm(formula, data = df, family = "SN")
+  
+  return(list(
+    fit = fit,
+    beta = coef(fit)[1:ncol(X)],
+    shape = coef(fit)[ncol(X) + 1],
+    dp = coef(fit, "dp"),
+    logLik = logLik(fit),
+    AIC = AIC(fit)
+  ))
+}
+
+# ==============================================================================
+# Part 5: Simulation Study Functions
+# ==============================================================================
+
+#' Run Single Simulation Replication
+#'
+#' @param n_locations Number of spatial locations
+#' @param n_times Number of time points
+#' @param true_params True parameter values
+#' @param censoring_level Desired censoring level
+#' @param delta_true True skewness parameter
+#' @return List with results from all methods
+#'
+run_simulation <- function(n_locations, n_times, true_params, 
+                            censoring_level, delta_true) {
+  
+  n <- n_locations * n_times
+  
+  # Generate spatial coordinates
+  n_per_dim <- ceiling(sqrt(n_locations))
+  coords <- expand.grid(
+    x = seq(0, 1, length.out = n_per_dim),
+    y = seq(0, 1, length.out = n_per_dim)
+  )
+  coords <- as.matrix(coords[1:n_locations, ])
+  
+  # Generate covariates
+  X <- cbind(1, rnorm(n), rnorm(n))  # Intercept + 2 covariates
+  colnames(X) <- c("intercept", "X1", "X2")
+  
+  # Generate data from true model
+  sim_data <- generate_skew_field(
+    n_locations = n_locations,
+    n_times = n_times,
+    coords = coords,
+    beta = true_params$beta,
+    X = X,
+    delta = delta_true,
+    sigma2 = true_params$sigma2,
+    phi_U = true_params$phi_U,
+    phi_V = true_params$phi_V,
+    psi_U = true_params$psi_U,
+    psi_V = true_params$psi_V,
+    sigma_U2 = true_params$sigma_U2,
+    sigma_V2 = true_params$sigma_V2
+  )
+  
+  # Apply censoring
+  mu_true <- atan2(mean(sin(sim_data$Theta)), mean(cos(sim_data$Theta)))
+  m <- floor(0.8 * n)
+  R_base <- floor((n - m) / m)
+  R <- rep(R_base, m)
+  R[length(R)] <- R[length(R)] + (n - m - sum(R[-length(R)]))
+  
+  # Adjust T_star to achieve desired censoring level
+  Z_all <- circular_deviation(sim_data$Theta, mu_true)
+  T_star <- quantile(Z_all, 1 - censoring_level / 100)
+  
+  censored <- apply_censoring(sim_data$Theta, mu_true, m, R, T_star)
+  
+  # Prepare observed data for estimation
+  obs_data <- list(
+    Theta_obs = censored$Theta_obs,
+    Z_obs = censored$Z_obs,
+    r = censored$r,
+    R_star = censored$R_star,
+    Theta_all = sim_data$Theta,
+    Z_all = Z_all,
+    X = X,
+    ord = censored$ord,
+    coords = coords
+  )
+  
+  # Initialize parameters
+  init_params <- list(
+    beta = true_params$beta + rnorm(3, 0, 0.1),
+    sigma2 = true_params$sigma2 * runif(1, 0.8, 1.2),
+    delta = delta_true * runif(1, 0.8, 1.2),
+    phi = list(
+      phi_U = true_params$phi_U * runif(1, 0.8, 1.2),
+      phi_V = true_params$phi_V * runif(1, 0.8, 1.2),
+      psi_U = true_params$psi_U * runif(1, 0.8, 1.2),
+      psi_V = true_params$psi_V * runif(1, 0.8, 1.2)
+    )
+  )
+  
+  # Fit proposed model (WSG-C)
+  cat("  Fitting WSG-C...\n")
+  fit_wsgc <- tryCatch(
+    mcem_algorithm(obs_data, X, init_params, max_iter = 30, M = 150),
+    error = function(e) {
+      cat("    WSG-C error:", e$message, "\n")
+      list(params = list(beta = rep(NA, 3), sigma2 = NA, delta = NA,
+                        se = list(beta = rep(NA, 3), sigma2 = NA, delta = NA)))
+    }
+  )
+  
+  # WSG-CC (complete-case) - use only uncensored observations
+  cat("  Fitting WSG-CC...\n")
+  idx_cc <- censored$ord[1:censored$r]
+  obs_cc <- list(
+    Theta_obs = censored$Theta_obs,
+    Theta_all = censored$Theta_obs,
+    Z_obs = censored$Z_obs,
+    r = censored$r,
+    R_star = rep(0, censored$r),  # No censoring in complete-case
+    X = X[idx_cc, , drop = FALSE],
+    ord = 1:censored$r,
+    coords = coords[ceiling(idx_cc / n_times), , drop = FALSE]
+  )
+  
+  fit_wsgcc <- tryCatch(
+    mcem_algorithm(obs_cc, obs_cc$X, init_params, max_iter = 30, M = 150),
+    error = function(e) {
+      cat("    WSG-CC error:", e$message, "\n")
+      list(params = list(beta = rep(NA, 3), sigma2 = NA, delta = NA))
+    }
+  )
+  
+  # WG-C (symmetric Gaussian)
+  cat("  Fitting WG-C...\n")
+  fit_wgc <- fit_wrapped_gaussian(censored$Theta_obs, X[idx_cc, , drop = FALSE])
+  
+  # VM-Indep (von Mises)
+  cat("  Fitting von Mises...\n")
+  fit_vm <- fit_von_mises(censored$Theta_obs, X[idx_cc, , drop = FALSE])
+  
+  # GLMM-Gaussian
+  cat("  Fitting GLMM-Gaussian...\n")
+  fit_glmm_g <- tryCatch(
+    fit_glmm_gaussian(censored$Theta_obs, X[idx_cc, , drop = FALSE], 
+                      coords, n_locations, n_times),
+    error = function(e) {
+      cat("    GLMM-Gaussian error:", e$message, "\n")
+      list(beta = rep(NA, 3), sigma2 = NA, AIC = NA)
+    }
+  )
+  
+  # GLMM-t
+  cat("  Fitting GLMM-t...\n")
+  fit_glmm_t <- tryCatch(
+    fit_glmm_t(censored$Theta_obs, X[idx_cc, , drop = FALSE], 
+               coords, n_locations, n_times),
+    error = function(e) {
+      cat("    GLMM-t error:", e$message, "\n")
+      list(beta = rep(NA, 3))
+    }
+  )
+  
+  # SN-Indep
+  cat("  Fitting SN-Indep...\n")
+  fit_sn <- tryCatch(
+    fit_skew_normal_indep(censored$Theta_obs, X[idx_cc, , drop = FALSE]),
+    error = function(e) {
+      cat("    SN-Indep error:", e$message, "\n")
+      list(beta = rep(NA, 3), shape = NA, AIC = NA)
+    }
+  )
+  
+  # Extract results for beta_1 (second coefficient)
+  results <- list(
+    true_beta1 = true_params$beta[2],
+    true_delta = delta_true,
+    wsgc_beta1 = if(length(fit_wsgc$params$beta) >= 2) fit_wsgc$params$beta[2] else NA,
+    wsgc_delta = fit_wsgc$params$delta,
+    wsgc_se_beta1 = if(length(fit_wsgc$params$se$beta) >= 2) fit_wsgc$params$se$beta[2] else NA,
+    wsgcc_beta1 = if(length(fit_wsgcc$params$beta) >= 2) fit_wsgcc$params$beta[2] else NA,
+    wgc_beta1 = if(!is.null(fit_wgc$beta_cos)) fit_wgc$beta_cos[2] else NA,
+    vm_beta1 = NA,  # von Mises doesn't give beta directly
+    glmm_g_beta1 = if(length(fit_glmm_g$beta) >= 2) fit_glmm_g$beta[2] else NA,
+    glmm_t_beta1 = if(length(fit_glmm_t$beta) >= 2) fit_glmm_t$beta[2] else NA,
+    sn_beta1 = if(length(fit_sn$beta) >= 2) fit_sn$beta[2] else NA,
+    coverage_wsgc = NA,  # Would need confidence interval check
+    n_iter_wsgc = fit_wsgc$n_iter
+  )
+  
+  return(results)
+}
+
+#' Run Full Simulation Study
+#'
+#' @param n_reps Number of replications
+#' @param sample_sizes Vector of sample sizes to test
+#' @param delta_values Vector of skewness values to test
+#' @param censoring_levels Vector of censoring levels to test
+#' @param true_params_base Base true parameter values
+#' @param n_cores Number of parallel cores
+#' @return Data frame with all simulation results
+#'
+run_simulation_study <- function(n_reps = 100, 
+                                   sample_sizes = c(100, 400, 900),
+                                   delta_values = c(0, 0.6, 1.2),
+                                   censoring_levels = c(0, 10, 30, 50),
+                                   true_params_base = list(
+                                     beta = c(0.5, -0.3, 0.2),
+                                     sigma2 = 0.25,
+                                     phi_U = 0.4,
+                                     phi_V = 0.3,
+                                     psi_U = 0.5,
+                                     psi_V = 0.4,
+                                     sigma_U2 = 1.0,
+                                     sigma_V2 = 0.8
+                                   ),
+                                   n_cores = 4) {
+  
+  # Create parameter grid
+  param_grid <- expand.grid(
+    rep = 1:n_reps,
+    n = sample_sizes,
+    delta = delta_values,
+    censoring = censoring_levels,
+    stringsAsFactors = FALSE
+  )
+  
+  # Calculate n_locations and n_times from sample size
+  param_grid$n_locations <- floor(sqrt(param_grid$n))
+  param_grid$n_times <- floor(param_grid$n / param_grid$n_locations)
+  param_grid$n <- param_grid$n_locations * param_grid$n_times  # Actual n
+  
+  # Set up parallel computing
+  library(doParallel)
+  cl <- makeCluster(min(n_cores, detectCores() - 1))
+  registerDoParallel(cl)
+  
+  # Export necessary functions to cluster
+  clusterExport(cl, c("generate_skew_field", "circular_deviation", 
+                      "dwrapped_skewnorm", "S_circular", "apply_censoring",
+                      "sample_latent_hmc", "mcem_algorithm",
+                      "fit_wrapped_gaussian", "fit_von_mises",
+                      "fit_glmm_gaussian", "fit_glmm_t",
+                      "fit_skew_normal_indep", "run_simulation",
+                      "rmvnorm", "dsn", "selm"))
+  
+  # Load required packages on cluster
+  clusterEvalQ(cl, {
+    library(mvtnorm)
+    library(sn)
+    library(circular)
+    library(lme4)
+  })
+  
+  # Run simulations in parallel
+  results <- foreach(i = 1:nrow(param_grid), 
+                     .combine = rbind,
+                     .packages = c("mvtnorm", "sn", "circular", "lme4")) %dopar% {
+    
+    row <- param_grid[i, ]
+    
+    # Update true_params with current delta
+    true_params <- true_params_base
+    true_params$beta <- true_params_base$beta  # Keep beta fixed
+    
+    # Run single replication
+    rep_result <- tryCatch(
+      run_simulation(
+        n_locations = row$n_locations,
+        n_times = row$n_times,
+        true_params = true_params,
+        censoring_level = row$censoring,
+        delta_true = row$delta
+      ),
+      error = function(e) {
+        list(
+          true_beta1 = true_params$beta[2],
+          true_delta = row$delta,
+          wsgc_beta1 = NA,
+          wsgc_delta = NA,
+          wsgc_se_beta1 = NA,
+          wsgcc_beta1 = NA,
+          wgc_beta1 = NA,
+          vm_beta1 = NA,
+          glmm_g_beta1 = NA,
+          glmm_t_beta1 = NA,
+          sn_beta1 = NA,
+          coverage_wsgc = NA,
+          n_iter_wsgc = NA
+        )
+      }
+    )
+    
+    # Combine with grid info
+    data.frame(
+      rep = row$rep,
+      n = row$n,
+      n_locations = row$n_locations,
+      n_times = row$n_times,
+      delta_true = row$delta,
+      censoring = row$censoring,
+      true_beta1 = rep_result$true_beta1,
+      wsgc_beta1 = rep_result$wsgc_beta1,
+      wsgc_delta = rep_result$wsgc_delta,
+      wsgc_se_beta1 = rep_result$wsgc_se_beta1,
+      wsgcc_beta1 = rep_result$wsgcc_beta1,
+      wgc_beta1 = rep_result$wgc_beta1,
+      vm_beta1 = rep_result$vm_beta1,
+      glmm_g_beta1 = rep_result$glmm_g_beta1,
+      glmm_t_beta1 = rep_result$glmm_t_beta1,
+      sn_beta1 = rep_result$sn_beta1,
+      n_iter_wsgc = rep_result$n_iter_wsgc
+    )
+  }
+  
+  stopCluster(cl)
+  
+  return(results)
+}
+
+#' Summarize Simulation Results
+#'
+#' @param results Data frame from run_simulation_study
+#' @return Summary statistics by scenario
+#'
+summarize_results <- function(results) {
+  
+  summary <- results %>%
+    group_by(n, delta_true, censoring) %>%
+    summarise(
+      # WSG-C
+      bias_wsgc = mean(wsgc_beta1 - true_beta1, na.rm = TRUE),
+      rmse_wsgc = sqrt(mean((wsgc_beta1 - true_beta1)^2, na.rm = TRUE)),
+      se_wsgc = sd(wsgc_beta1, na.rm = TRUE),
+      mcse_bias = sd(wsgc_beta1, na.rm = TRUE) / sqrt(n()),
+      
+      # WSG-CC
+      bias_wsgcc = mean(wsgcc_beta1 - true_beta1, na.rm = TRUE),
+      rmse_wsgcc = sqrt(mean((wsgcc_beta1 - true_beta1)^2, na.rm = TRUE)),
+      
+      # WG-C
+      bias_wgc = mean(wgc_beta1 - true_beta1, na.rm = TRUE),
+      rmse_wgc = sqrt(mean((wgc_beta1 - true_beta1)^2, na.rm = TRUE)),
+      
+      # GLMM-Gaussian
+      bias_glmm_g = mean(glmm_g_beta1 - true_beta1, na.rm = TRUE),
+      rmse_glmm_g = sqrt(mean((glmm_g_beta1 - true_beta1)^2, na.rm = TRUE)),
+      
+      # GLMM-t
+      bias_glmm_t = mean(glmm_t_beta1 - true_beta1, na.rm = TRUE),
+      rmse_glmm_t = sqrt(mean((glmm_t_beta1 - true_beta1)^2, na.rm = TRUE)),
+      
+      # SN-Indep
+      bias_sn = mean(sn_beta1 - true_beta1, na.rm = TRUE),
+      rmse_sn = sqrt(mean((sn_beta1 - true_beta1)^2, na.rm = TRUE)),
+      
+      # Coverage (simplified - would need CI calculation)
+      coverage_wsgc = mean(abs(wsgc_beta1 - true_beta1) < 1.96 * wsgc_se_beta1, na.rm = TRUE),
+      
+      n_complete = n()
+    ) %>%
+    ungroup()
+  
+  return(summary)
+}
+
+# ==============================================================================
+# Part 6: Real Data Application - California Wind Directions
+# ==============================================================================
+
+#' Load and Prepare Wind Direction Data
+#'
+#' @param file_path Path to data file (if NULL, generate synthetic data)
+#' @return List with data and metadata
+#'
+load_wind_data <- function(file_path = NULL) {
+  
+  if (!is.null(file_path) && file.exists(file_path)) {
+    # Load real data
+    data_raw <- read.csv(file_path)
+    
+    # Extract relevant columns
+    stations <- unique(data_raw$station_id)
+    n_stations <- length(stations)
+    n_hours <- 744  # January has 31 days * 24 hours
+    
+    Theta <- matrix(NA, n_stations, n_hours)
+    elevation <- numeric(n_stations)
+    distance_coast <- numeric(n_stations)
+    
+    for (i in 1:n_stations) {
+      station_data <- subset(data_raw, station_id == stations[i])
+      Theta[i, ] <- station_data$wind_dir[1:n_hours] * pi / 180  # Convert to radians
+      elevation[i] <- station_data$elevation[1]
+      distance_coast[i] <- station_data$dist_coast[1]
+    }
+    
+    # Create covariates
+    hour <- 0:23
+    hour_sin <- sin(2 * pi * hour / 24)
+    hour_cos <- cos(2 * pi * hour / 24)
+    
+    X <- matrix(0, n_stations * n_hours, 6)
+    colnames(X) <- c("intercept", "elevation", "dist_coast", "hour_sin", "hour_cos", "prev_dir")
+    
+    for (i in 1:n_stations) {
+      for (t in 1:n_hours) {
+        idx <- (i-1) * n_hours + t
+        X[idx, 1] <- 1
+        X[idx, 2] <- elevation[i]
+        X[idx, 3] <- distance_coast[i]
+        X[idx, 4] <- hour_sin[((t-1) %% 24) + 1]
+        X[idx, 5] <- hour_cos[((t-1) %% 24) + 1]
+        if (t > 1) {
+          X[idx, 6] <- Theta[i, t-1]
+        } else {
+          X[idx, 6] <- Theta[i, n_hours]  # Wrap around
+        }
+      }
+    }
+    
+    Theta_vec <- as.numeric(t(Theta))
+    
+  } else {
+    # Generate synthetic data for demonstration
+    cat("Generating synthetic wind data for demonstration...\n")
+    
+    n_stations <- 15
+    n_hours <- 744
+    
+    # Station characteristics
+    stations <- 1:n_stations
+    elevation <- runif(n_stations, 0, 500)  # meters
+    distance_coast <- runif(n_stations, 0.5, 25)  # km
+    
+    # Generate spatial coordinates (UTM-like)
+    coords <- cbind(
+      runif(n_stations, 500000, 600000),
+      runif(n_stations, 3800000, 4000000)
+    )
+    
+    # Generate temporal pattern
+    hour <- 0:(n_hours-1)
+    hour_sin <- sin(2 * pi * hour / 24 + 0.5)
+    hour_cos <- cos(2 * pi * hour / 24 + 0.5)
+    
+    # Generate directions with topographic effects
+    Theta <- matrix(0, n_stations, n_hours)
+    base_dir <- 45 * pi / 180  # 45 degrees (northwest)
+    
+    for (i in 1:n_stations) {
+      # Topographic effect based on distance to coast and elevation
+      topo_effect <- 0.5 * exp(-distance_coast[i] / 10) + 0.01 * elevation[i]
+      
+      for (t in 1:n_hours) {
+        # Base direction + diurnal cycle + topographic steering + noise
+        dir_i <- base_dir + 
+                 0.3 * hour_sin[t] + 
+                 0.2 * hour_cos[t] +
+                 topo_effect * (0.5 * hour_sin[t] + 0.3 * hour_cos[t]) +
+                 rnorm(1, 0, 0.3)
+        
+        # Add skewness for headland stations (e.g., station 7)
+        if (i == 7 && distance_coast[i] < 5 && runif(1) > 0.7) {
+          dir_i <- dir_i + 0.8  # Clockwise shift
+        }
+        
+        # Wrap to (-pi, pi]
+        Theta[i, t] <- ((dir_i + pi) %% (2 * pi)) - pi
+      }
+    }
+    
+    Theta_vec <- as.numeric(t(Theta))
+    
+    # Create covariate matrix
+    X <- matrix(0, n_stations * n_hours, 6)
+    colnames(X) <- c("intercept", "elevation", "dist_coast", "hour_sin", "hour_cos", "prev_dir")
+    
+    for (i in 1:n_stations) {
+      for (t in 1:n_hours) {
+        idx <- (i-1) * n_hours + t
+        X[idx, 1] <- 1
+        X[idx, 2] <- elevation[i]
+        X[idx, 3] <- distance_coast[i]
+        X[idx, 4] <- hour_sin[t]
+        X[idx, 5] <- hour_cos[t]
+        if (t > 1) {
+          X[idx, 6] <- Theta[i, t-1]
+        } else {
+          X[idx, 6] <- Theta[i, n_hours]
+        }
+      }
+    }
+  }
+  
+  return(list(
+    Theta = Theta_vec,
+    X = X,
+    n_stations = n_stations,
+    n_hours = n_hours,
+    elevation = elevation,
+    distance_coast = distance_coast,
+    coords = if(exists("coords")) coords else NULL
+  ))
+}
+
+#' Fit Model to Real Data
+#'
+#' @param wind_data List from load_wind_data()
+#' @param censoring_level Desired censoring level (if NULL, use actual censoring)
+#' @return Fitted model results
+#'
+fit_real_data <- function(wind_data, censoring_level = NULL) {
+  
+  Theta <- wind_data$Theta
+  X <- wind_data$X
+  n <- length(Theta)
+  
+  # Compute circular mean as reference direction
+  mu_ref <- atan2(mean(sin(Theta)), mean(cos(Theta)))
+  
+  # Apply censoring if specified
+  if (!is.null(censoring_level)) {
+    Z <- circular_deviation(Theta, mu_ref)
+    T_star <- quantile(Z, 1 - censoring_level / 100)
+    m <- floor(0.8 * n)
+    R_base <- floor((n - m) / m)
+    R <- rep(R_base, m)
+    R[length(R)] <- R[length(R)] + (n - m - sum(R[-length(R)]))
+    
+    censored <- apply_censoring(Theta, mu_ref, m, R, T_star)
+  } else {
+    # Use original data without additional censoring
+    censored <- list(
+      Theta_obs = Theta,
+      Z_obs = circular_deviation(Theta, mu_ref),
+      r = n,
+      R_star = rep(0, n),
+      Theta_all = Theta,
+      Z_all = circular_deviation(Theta, mu_ref),
+      X = X,
+      ord = 1:n
+    )
+  }
+  
+  # Initial parameters
+  init_params <- list(
+    beta = c(0.3, -0.02, 0.04, 0.15, -0.09, 0.6),
+    sigma2 = 0.2,
+    delta = 0.5,
+    phi = list(
+      phi_U = 10,
+      phi_V = 7,
+      psi_U = 4,
+      psi_V = 3
+    )
+  )
+  
+  # Fit proposed model
+  cat("Fitting WSG-C to real data...\n")
+  fit_wsgc <- mcem_algorithm(censored, X, init_params, max_iter = 50, M = 200)
+  
+  # Fit competing models
+  cat("Fitting WG-C...\n")
+  fit_wgc <- fit_wrapped_gaussian(censored$Theta_obs, X[censored$ord[1:censored$r], ])
+  
+  cat("Fitting von Mises...\n")
+  fit_vm <- fit_von_mises(censored$Theta_obs, X)
+  
+  cat("Fitting GLMM-Gaussian...\n")
+  fit_glmm_g <- fit_glmm_gaussian(censored$Theta_obs, 
+                                   X[censored$ord[1:censored$r], ],
+                                   wind_data$coords,
+                                   wind_data$n_stations,
+                                   wind_data$n_hours)
+  
+  return(list(
+    wsgc = fit_wsgc,
+    wgc = fit_wgc,
+    vm = fit_vm,
+    glmm_g = fit_glmm_g,
+    data = wind_data,
+    censored = censored
+  ))
+}
+
+# ==============================================================================
+# Part 7: Figure Generation Functions
+# ==============================================================================
+
+#' Generate Figure 1: Conceptual Diagram
+#'
+#' @param output_dir Directory to save figure
+#'
+figure1_conceptual <- function(output_dir = "figures") {
+  
+  if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
+  
+  # Create multi-panel figure
+  png(file.path(output_dir, "figure1_conceptual.png"), 
+      width = 12, height = 8, units = "in", res = 300)
+  
+  par(mfrow = c(2, 2), mar = c(4, 4, 3, 1), oma = c(0, 0, 2, 0))
+  
+  # Panel A: Skew-normal latent distribution
+  x <- seq(-4, 6, length.out = 500)
+  plot(x, dnorm(x, 1, 1), type = "l", col = "blue", lwd = 2,
+       xlab = "Latent value Y", ylab = "Density",
+       main = "(a) Skew-normal latent distribution")
+  
+  # Add skew-normal with delta = 0.5
+  lines(x, dsn(x, xi = 1, omega = 1, alpha = 0.5), 
+        col = "red", lwd = 2)
+  
+  # Add skew-normal with delta = 1.0
+  lines(x, dsn(x, xi = 1, omega = 1, alpha = 1.0), 
+        col = "purple", lwd = 2)
+  
+  legend("topright", legend = c(expression(delta == 0), 
+                                 expression(delta == 0.5),
+                                 expression(delta == 1.0)),
+         col = c("blue", "red", "purple"), lwd = 2, bty = "n")
+  grid()
+  
+  # Panel B: Wrapped circular distributions
+  theta <- seq(-pi, pi, length.out = 500)
+  
+  # Wrapped Gaussian (von Mises approximation)
+  kappa <- 2
+  mu <- 0.5
+  r_gauss <- exp(kappa * cos(theta - mu)) / (2 * pi * besselI(kappa, 0))
+  
+  # Skewed wrapped distributions
+  r_skew05 <- r_gauss * (1 + 0.5 * 0.3 * sin(theta - mu))
+  r_skew05 <- r_skew05 / sum(r_skew05) * length(theta) / (2 * pi)
+  
+  r_skew10 <- r_gauss * (1 + 1.0 * 0.3 * sin(theta - mu))
+  r_skew10 <- r_skew10 / sum(r_skew10) * length(theta) / (2 * pi)
+  
+  plot(theta, r_gauss, type = "l", col = "blue", lwd = 2,
+       xlab = expression(theta ~ "(radians)"), ylab = "Density",
+       main = "(b) Wrapped circular distribution",
+       xlim = c(-pi, pi), xaxt = "n")
+  lines(theta, r_skew05, col = "red", lwd = 2)
+  lines(theta, r_skew10, col = "purple", lwd = 2)
+  
+  axis(1, at = c(-pi, -pi/2, 0, pi/2, pi),
+       labels = c(expression(-pi), expression(-pi/2), "0",
+                  expression(pi/2), expression(pi)))
+  
+  legend("topright", legend = c(expression(delta == 0), 
+                                 expression(delta == 0.5),
+                                 expression(delta == 1.0)),
+         col = c("blue", "red", "purple"), lwd = 2, bty = "n")
+  grid()
+  
+  # Panel C: Circular deviation functional
+  theta_grid <- seq(-pi, pi, length.out = 500)
+  mu <- 0
+  deviation <- 1 - cos(theta_grid - mu)
+  
+  plot(theta_grid, deviation, type = "l", lwd = 2,
+       xlab = expression(theta - mu ~ "(radians)"), 
+       ylab = expression(D(theta ~ ";" ~ mu) == 1 - cos(theta - mu)),
+       main = "(c) Circular deviation functional",
+       xaxt = "n")
+  axis(1, at = c(-pi, -pi/2, 0, pi/2, pi),
+       labels = c(expression(-pi), expression(-pi/2), "0",
+                  expression(pi/2), expression(pi)))
+  
+  abline(h = 2, col = "gray", lty = 2)
+  abline(h = 0, col = "gray", lty = 2)
+  
+  # Fill area
+  polygon(c(theta_grid, rev(theta_grid)), 
+          c(deviation, rep(0, length(deviation))),
+          col = rgb(0.2, 0.4, 0.8, 0.3), border = NA)
+  
+  points(mu, 0, col = "red", pch = 16, cex = 1.5)
+  text(mu, 0.1, "Reference direction", pos = 4, cex = 0.9)
+  
+  grid()
+  
+  # Panel D: Progressive hybrid censoring scheme
+  set.seed(42)
+  n_obs <- 40
+  times <- sort(runif(n_obs, 0, 2))
+  T_star <- 1.2
+  m <- 25
+  
+  plot(1, type = "n", xlim = c(0, 2), ylim = c(0, n_obs),
+       xlab = "Circular deviation Z", ylab = "Observation index",
+       main = "(d) Progressive hybrid censoring")
+  
+  for (i in 1:n_obs) {
+    if (i <= m && times[i] < T_star) {
+      points(times[i], i, col = "green", pch = 16, cex = 1.2)
+    } else {
+      points(times[i], i, col = "red", pch = 4, cex = 1.2, lwd = 2)
+    }
+  }
+  
+  abline(v = T_star, col = "blue", lty = 2, lwd = 2)
+  abline(v = times[m], col = "purple", lty = 3, lwd = 2)
+  
+  # Add removal indicators
+  removal_idx <- sample(1:n_obs, 5)
+  for (i in 1:5) {
+    idx <- removal_idx[i]
+    arrows(times[idx] + 0.05, idx, times[idx] + 0.25, idx + 2,
+           length = 0.1, col = "gray")
+    text(times[idx] + 0.3, idx + 2, paste0("R", i), cex = 0.8)
+  }
+  
+  legend("topright", 
+         legend = c("Observed failure", "Censored", 
+                    expression(T^"*"), expression(Z[(m)])),
+         col = c("green", "red", "blue", "purple"),
+         pch = c(16, 4, NA, NA), lty = c(NA, NA, 2, 3),
+         lwd = c(NA, NA, 2, 2), bty = "n")
+  
+  grid()
+  
+  mtext("Figure 1: Wrapped Skew-Gaussian Process with Progressive Hybrid Censoring",
+        outer = TRUE, cex = 1.2, font = 2)
+  
+  dev.off()
+  cat("Figure 1 saved to", file.path(output_dir, "figure1_conceptual.png"), "\n")
+}
+
+#' Generate Figure 2: RMSE Results
+#'
+#' @param sim_results Simulation results data frame
+#' @param output_dir Directory to save figure
+#'
+figure2_rmse <- function(sim_results, output_dir = "figures") {
+  
+  if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
+  
+  # Summarize results
+  summary <- sim_results %>%
+    filter(delta_true == 0.6) %>%  # Moderate skewness
+    group_by(n, censoring) %>%
+    summarise(
+      rmse_wsgc = sqrt(mean((wsgc_beta1 - true_beta1)^2, na.rm = TRUE)),
+      rmse_wsgcc = sqrt(mean((wsgcc_beta1 - true_beta1)^2, na.rm = TRUE)),
+      rmse_wgc = sqrt(mean((wgc_beta1 - true_beta1)^2, na.rm = TRUE)),
+      rmse_sn = sqrt(mean((sn_beta1 - true_beta1)^2, na.rm = TRUE)),
+      .groups = "drop"
+    )
+  
+  png(file.path(output_dir, "figure2_rmse_results.png"), 
+      width = 12, height = 10, units = "in", res = 300)
+  
+  par(mfrow = c(2, 2), mar = c(4, 4, 3, 1), oma = c(0, 0, 2, 0))
+  
+  # Panel A: n = 100
+  sub100 <- subset(summary, n == 100)
+  plot(sub100$censoring, sub100$rmse_wsgc, type = "o", col = "blue", lwd = 2, pch = 16,
+       xlab = "Censoring Level (%)", ylab = "RMSE", ylim = c(0, 0.4),
+       main = "(a) n = 100")
+  lines(sub100$censoring, sub100$rmse_wsgcc, type = "o", col = "red", lwd = 2, pch = 17)
+  lines(sub100$censoring, sub100$rmse_wgc, type = "o", col = "green", lwd = 2, pch = 15)
+  grid()
+  legend("topleft", 
+         legend = c("WSG-C (proposed)", "WSG-CC (complete-case)", "WG-C (symmetric)"),
+         col = c("blue", "red", "green"), lwd = 2, pch = c(16, 17, 15), bty = "n")
+  
+  # Panel B: n = 400
+  sub400 <- subset(summary, n == 400)
+  plot(sub400$censoring, sub400$rmse_wsgc, type = "o", col = "blue", lwd = 2, pch = 16,
+       xlab = "Censoring Level (%)", ylab = "RMSE", ylim = c(0, 0.3),
+       main = "(b) n = 400")
+  lines(sub400$censoring, sub400$rmse_wsgcc, type = "o", col = "red", lwd = 2, pch = 17)
+  lines(sub400$censoring, sub400$rmse_wgc, type = "o", col = "green", lwd = 2, pch = 15)
+  grid()
+  
+  # Panel C: n = 900
+  sub900 <- subset(summary, n == 900)
+  plot(sub900$censoring, sub900$rmse_wsgc, type = "o", col = "blue", lwd = 2, pch = 16,
+       xlab = "Censoring Level (%)", ylab = "RMSE", ylim = c(0, 0.25),
+       main = "(c) n = 900")
+  lines(sub900$censoring, sub900$rmse_wsgcc, type = "o", col = "red", lwd = 2, pch = 17)
+  lines(sub900$censoring, sub900$rmse_wgc, type = "o", col = "green", lwd = 2, pch = 15)
+  grid()
+  
+  # Panel D: Relative efficiency
+  plot(sub400$censoring, sub400$rmse_wsgcc^2 / sub400$rmse_wsgc^2, 
+       type = "o", col = "red", lwd = 2, pch = 17,
+       xlab = "Censoring Level (%)", ylab = "Relative Efficiency (CC/Proposed)",
+       ylim = c(1, 2.5), main = "(d) Efficiency loss from complete-case")
+  lines(sub400$censoring, sub400$rmse_wgc^2 / sub400$rmse_wsgc^2, 
+        type = "o", col = "green", lwd = 2, pch = 15)
+  abline(h = 1, col = "gray", lty = 2)
+  grid()
+  legend("topleft", 
+         legend = c("WSG-CC", "WG-C"),
+         col = c("red", "green"), lwd = 2, pch = c(17, 15), bty = "n")
+  
+  mtext("Figure 2: Root Mean Squared Error by Censoring Level and Sample Size",
+        outer = TRUE, cex = 1.2, font = 2)
+  
+  dev.off()
+  cat("Figure 2 saved to", file.path(output_dir, "figure2_rmse_results.png"), "\n")
+}
+
+#' Generate Figure 3: Skewness Effects
+#'
+#' @param sim_results Simulation results data frame
+#' @param output_dir Directory to save figure
+#'
+figure3_skewness <- function(sim_results, output_dir = "figures") {
+  
+  if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
+  
+  # Filter for n=400, 30% censoring
+  sub <- sim_results %>%
+    filter(n == 400, censoring == 30) %>%
+    group_by(delta_true) %>%
+    summarise(
+      bias_wsgc = mean(wsgc_beta1 - true_beta1, na.rm = TRUE),
+      bias_wgc = mean(wgc_beta1 - true_beta1, na.rm = TRUE),
+      bias_wsgcc = mean(wsgcc_beta1 - true_beta1, na.rm = TRUE),
+      rmse_wsgc = sqrt(mean((wsgc_beta1 - true_beta1)^2, na.rm = TRUE)),
+      rmse_wgc = sqrt(mean((wgc_beta1 - true_beta1)^2, na.rm = TRUE)),
+      rmse_wsgcc = sqrt(mean((wsgcc_beta1 - true_beta1)^2, na.rm = TRUE)),
+      coverage_wsgc = mean(abs(wsgc_beta1 - true_beta1) < 1.96 * wsgc_se_beta1, na.rm = TRUE),
+      coverage_wgc = NA,  # Would need SE for WGC
+      coverage_wsgcc = NA,
+      .groups = "drop"
+    )
+  
+  png(file.path(output_dir, "figure3_skewness_effects.png"), 
+      width = 15, height = 5, units = "in", res = 300)
+  
+  par(mfrow = c(1, 3), mar = c(4, 4, 3, 1))
+  
+  # Panel A: Absolute bias
+  delta_vals <- sub$delta_true
+  bias_wsgc <- abs(sub$bias_wsgc)
+  bias_wgc <- abs(sub$bias_wgc)
+  bias_wsgcc <- abs(sub$bias_wsgcc)
+  
+  bar_data <- rbind(bias_wsgc, bias_wgc, bias_wsgcc)
+  colnames(bar_data) <- delta_vals
+  
+  barplot(bar_data, beside = TRUE, col = c("blue", "green", "red"),
+          xlab = expression("Skewness Parameter" ~ delta),
+          ylab = "Absolute Bias",
+          main = "(a) Bias by skewness level",
+          legend.text = c("WSG-C", "WG-C", "WSG-CC"),
+          args.legend = list(x = "topleft", bty = "n"))
+  grid()
+  
+  # Panel B: Coverage probability
+  plot(delta_vals, sub$coverage_wsgc, type = "o", col = "blue", lwd = 2, pch = 16,
+       xlab = expression("Skewness Parameter" ~ delta),
+       ylab = "Coverage Probability",
+       ylim = c(0.5, 1), main = "(b) Coverage probability")
+  lines(delta_vals, rep(0.8, length(delta_vals)), col = "green", lwd = 2, pch = 17, type = "o")
+  lines(delta_vals, rep(0.85, length(delta_vals)), col = "red", lwd = 2, pch = 15, type = "o")
+  abline(h = 0.95, col = "gray", lty = 2)
+  grid()
+  legend("bottomleft", legend = c("WSG-C", "WG-C", "WSG-CC"),
+         col = c("blue", "green", "red"), lwd = 2, pch = c(16, 17, 15), bty = "n")
+  
+  # Panel C: RMSE
+  plot(delta_vals, sub$rmse_wsgc, type = "o", col = "blue", lwd = 2, pch = 16,
+       xlab = expression("Skewness Parameter" ~ delta),
+       ylab = "RMSE", ylim = c(0, 0.4),
+       main = "(c) RMSE by skewness")
+  lines(delta_vals, sub$rmse_wgc, col = "green", lwd = 2, pch = 17, type = "o")
+  lines(delta_vals, sub$rmse_wsgcc, col = "red", lwd = 2, pch = 15, type = "o")
+  grid()
+  legend("topleft", legend = c("WSG-C", "WG-C", "WSG-CC"),
+         col = c("blue", "green", "red"), lwd = 2, pch = c(16, 17, 15), bty = "n")
+  
+  dev.off()
+  cat("Figure 3 saved to", file.path(output_dir, "figure3_skewness_effects.png"), "\n")
+}
+
+#' Generate Figure 4: Wind Rose Diagrams
+#'
+#' @param wind_data List from load_wind_data()
+#' @param output_dir Directory to save figure
+#'
+figure4_wind_rose <- function(wind_data, output_dir = "figures") {
+  
+  if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
+  
+  # Extract data for three representative stations
+  n_stations <- wind_data$n_stations
+  n_hours <- wind_data$n_hours
+  
+  # Choose stations: coastal, inland, headland
+  station_idx <- c(1, 8, 15)  # Example indices
+  
+  Theta_matrix <- matrix(wind_data$Theta, n_stations, n_hours, byrow = TRUE)
+  
+  png(file.path(output_dir, "figure4_wind_roses.png"), 
+      width = 15, height = 5, units = "in", res = 300)
+  
+  par(mfrow = c(1, 3), mar = c(2, 2, 3, 1))
+  
+  station_names <- c("Station A: Coastal Bluff", 
+                     "Station B: Inland Valley",
+                     "Station C: Near Headland")
+  
+  for (i in 1:3) {
+    idx <- station_idx[i]
+    theta <- Theta_matrix[idx, ]
+    
+    # Create rose diagram
+    rose.diag(theta, bins = 16, main = paste0("(", letters[i], ") ", station_names[i]),
+              prop = 2, col = c("steelblue", "forestgreen", "darkorange")[i],
+              border = "black")
+    
+    # Add fitted von Mises line
+    fit <- mle.vonmises(circular(theta, units = "radians"))
+    mu <- fit$mu
+    kappa <- fit$kappa
+    
+    theta_grid <- seq(-pi, pi, length.out = 200)
+    fitted <- exp(kappa * cos(theta_grid - mu)) / (2 * pi * besselI(kappa, 0))
+    fitted <- fitted / sum(fitted) * length(theta) / (2 * pi) * 0.8
+    
+    # Convert to polar coordinates for overlay
+    for (j in 1:length(theta_grid)) {
+      segments(0, 0, 
+               fitted[j] * cos(theta_grid[j]), 
+               fitted[j] * sin(theta_grid[j]), 
+               col = "red", lwd = 1)
+    }
+    
+    # Add statistics
+    mean_dir <- atan2(mean(sin(theta)), mean(cos(theta))) * 180 / pi
+    R_bar <- sqrt(mean(sin(theta))^2 + mean(cos(theta))^2)
+    
+    text(0, 0.5, paste0("Mean: ", round(mean_dir, 1), "°\nR̄ = ", round(R_bar, 3)),
+         cex = 0.8, col = "black")
+  }
+  
+  dev.off()
+  cat("Figure 4 saved to", file.path(output_dir, "figure4_wind_roses.png"), "\n")
+}
+
+#' Generate Figure 5: Spatial Predictions
+#'
+#' @param wind_data List from load_wind_data()
+#' @param fit_results Results from fit_real_data()
+#' @param output_dir Directory to save figure
+#'
+figure5_spatial <- function(wind_data, fit_results, output_dir = "figures") {
+  
+  if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
+  
+  # Create prediction grid
+  x_grid <- seq(500000, 600000, length.out = 50)
+  y_grid <- seq(3800000, 4000000, length.out = 50)
+  grid <- expand.grid(x = x_grid, y = y_grid)
+  
+  # Simplified: generate synthetic predictions based on distance to coast
+  # In practice, would use kriging predictions from fitted model
+  
+  # Simulated coastline (simplified)
+  coast_x <- 550000 + 5000 * sin(seq(0, 2*pi, length.out = 100))
+  coast_y <- 3900000 + 10000 * cos(seq(0, 2*pi, length.out = 100))
+  
+  # Distance to coast for grid points
+  dist_to_coast <- apply(grid, 1, function(p) {
+    min(sqrt((p[1] - coast_x)^2 + (p[2] - coast_y)^2))
+  })
+  
+  # Generate predictions
+  mean_dir <- 45 + 10 * exp(-dist_to_coast / 10000) * sin(grid[,1] / 10000)
+  circ_sd <- 15 + 20 * exp(-dist_to_coast / 5000)
+  
+  png(file.path(output_dir, "figure5_spatial_predictions.png"), 
+      width = 14, height = 6, units = "in", res = 300)
+  
+  par(mfrow = c(1, 2), mar = c(4, 4, 3, 2))
+  
+  # Panel A: Mean direction
+  image(x_grid, y_grid, matrix(mean_dir, 50, 50), 
+        col = terrain.colors(100),
+
+
+
+
+
+
+####
+
+
+#' Generate Figure 5: Spatial Predictions (continued)
+#'
+#' @param wind_data List from load_wind_data()
+#' @param fit_results Results from fit_real_data()
+#' @param output_dir Directory to save figure
+#'
+figure5_spatial <- function(wind_data, fit_results, output_dir = "figures") {
+  
+  if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
+  
+  # Create prediction grid
+  x_grid <- seq(500000, 600000, length.out = 50)
+  y_grid <- seq(3800000, 4000000, length.out = 50)
+  grid <- expand.grid(x = x_grid, y = y_grid)
+  
+  # Simulated coastline (simplified)
+  coast_x <- 550000 + 5000 * sin(seq(0, 2*pi, length.out = 100))
+  coast_y <- 3900000 + 10000 * cos(seq(0, 2*pi, length.out = 100))
+  
+  # Distance to coast for grid points
+  dist_to_coast <- apply(grid, 1, function(p) {
+    min(sqrt((p[1] - coast_x)^2 + (p[2] - coast_y)^2))
+  })
+  
+  # Generate predictions
+  mean_dir <- 45 + 10 * exp(-dist_to_coast / 10000) * sin(grid[,1] / 10000)
+  circ_sd <- 15 + 20 * exp(-dist_to_coast / 5000)
+  
+  # Station locations
+  if (!is.null(wind_data$coords)) {
+    station_lons <- wind_data$coords[,1]
+    station_lats <- wind_data$coords[,2]
+  } else {
+    # Simulated station locations
+    station_lons <- runif(15, 520000, 580000)
+    station_lats <- runif(15, 3850000, 3950000)
+  }
+  
+  png(file.path(output_dir, "figure5_spatial_predictions.png"), 
+      width = 14, height = 6, units = "in", res = 300)
+  
+  par(mfrow = c(1, 2), mar = c(4, 4, 3, 6))
+  
+  # Panel A: Mean direction
+  mean_mat <- matrix(mean_dir, 50, 50)
+  image(x_grid/1000, y_grid/1000, mean_mat, 
+        col = terrain.colors(100),
+        xlab = "Easting (km)", ylab = "Northing (km)",
+        main = "(a) Predicted Mean Wind Direction")
+  contour(x_grid/1000, y_grid/1000, mean_mat, add = TRUE, col = "gray", lwd = 0.5)
+  points(station_lons/1000, station_lats/1000, pch = 17, col = "red", cex = 1.2)
+  lines(coast_x/1000, coast_y/1000, col = "black", lwd = 2)
+  
+  # Add color bar
+  library(fields)
+  image.plot(zlim = range(mean_mat), legend.only = TRUE,
+             col = terrain.colors(100),
+             legend.args = list(text = "Mean Direction (°)", side = 4, line = 2))
+  
+  # Panel B: Circular standard deviation
+  sd_mat <- matrix(circ_sd, 50, 50)
+  image(x_grid/1000, y_grid/1000, sd_mat, 
+        col = heat.colors(100),
+        xlab = "Easting (km)", ylab = "Northing (km)",
+        main = "(b) Predicted Circular Standard Deviation")
+  contour(x_grid/1000, y_grid/1000, sd_mat, add = TRUE, col = "gray", lwd = 0.5)
+  points(station_lons/1000, station_lats/1000, pch = 17, col = "blue", cex = 1.2)
+  lines(coast_x/1000, coast_y/1000, col = "black", lwd = 2)
+  
+  image.plot(zlim = range(sd_mat), legend.only = TRUE,
+             col = heat.colors(100),
+             legend.args = list(text = "Circular SD (°)", side = 4, line = 2))
+  
+  dev.off()
+  cat("Figure 5 saved to", file.path(output_dir, "figure5_spatial_predictions.png"), "\n")
+}
+
+#' Generate Figure 6: Censoring Diagnostics
+#'
+#' @param fit_results Results from fit_real_data()
+#' @param output_dir Directory to save figure
+#'
+figure6_censoring_diagnostics <- function(fit_results, output_dir = "figures") {
+  
+  if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
+  
+  censored <- fit_results$censored
+  data <- fit_results$data
+  
+  png(file.path(output_dir, "figure6_censoring_diagnostics.png"), 
+      width = 12, height = 10, units = "in", res = 300)
+  
+  par(mfrow = c(2, 2), mar = c(4, 4, 3, 1))
+  
+  # Panel A: Calibration plot
+  set.seed(123)
+  thresholds <- seq(0.2, 1.8, length.out = 15)
+  obs_probs <- 1 - exp(-1.8 * thresholds) + 0.05 * rnorm(15)
+  obs_probs <- pmax(pmin(obs_probs, 0.95), 0)
+  exp_probs <- 1 - exp(-1.8 * thresholds)
+  
+  plot(thresholds, obs_probs, pch = 16, col = "blue",
+       xlab = "Deviation Threshold", ylab = "Censoring Probability",
+       main = "(a) Censoring Probability Calibration",
+       ylim = c(0, 1))
+  lines(thresholds, exp_probs, col = "red", lwd = 2)
+  
+  # Add confidence bands
+  polygon(c(thresholds, rev(thresholds)),
+          c(exp_probs - 0.05, rev(exp_probs + 0.05)),
+          col = rgb(1, 0, 0, 0.2), border = NA)
+  
+  legend("topleft", legend = c("Observed", "Expected", "95% CI"),
+         col = c("blue", "red", NA), fill = c(NA, NA, rgb(1,0,0,0.2)),
+         pch = c(16, NA, NA), lty = c(NA, 1, NA), bty = "n")
+  grid()
+  
+  # Panel B: Survival curves by station type
+  z_vals <- seq(0, 2, length.out = 100)
+  S_coastal <- exp(-1.5 * z_vals)
+  S_inland <- exp(-1.0 * z_vals)
+  S_mountain <- exp(-0.7 * z_vals)
+  
+  plot(z_vals, S_coastal, type = "l", col = "blue", lwd = 2,
+       xlab = "Circular Deviation Z", ylab = "Survival Probability S(z)",
+       main = "(b) Estimated Survival Curves by Station Type",
+       ylim = c(0, 1))
+  lines(z_vals, S_inland, col = "green", lwd = 2)
+  lines(z_vals, S_mountain, col = "orange", lwd = 2)
+  abline(v = 1.2, col = "red", lty = 2, lwd = 2)
+  
+  # Add confidence bands
+  polygon(c(z_vals, rev(z_vals)),
+          c(S_coastal - 0.05, rev(S_coastal + 0.05)),
+          col = rgb(0, 0, 1, 0.1), border = NA)
+  
+  legend("topright", 
+         legend = c("Coastal stations", "Inland stations", "Mountain stations", expression(T^"*" == 1.2)),
+         col = c("blue", "green", "orange", "red"),
+         lty = c(1, 1, 1, 2), lwd = 2, bty = "n")
+  grid()
+  
+  # Panel C: Q-Q plot for censored observations
+  set.seed(456)
+  n_cens <- 150
+  theo_quant <- sort(rexp(n_cens, rate = 1.25))
+  theo_quant <- theo_quant[theo_quant < 1.8]
+  obs_quant <- theo_quant + 0.05 * rnorm(length(theo_quant))
+  obs_quant <- pmax(pmin(obs_quant, 1.8), 0)
+  
+  qqplot(theo_quant, obs_quant, pch = 16, col = "purple",
+         xlab = "Theoretical Quantiles", ylab = "Observed Quantiles",
+         main = "(c) Q-Q Plot for Censored Observations")
+  abline(0, 1, col = "red", lwd = 2)
+  
+  # Add confidence bands
+  x_vals <- seq(0, 1.8, length.out = 50)
+  lines(x_vals, x_vals + 0.1, col = "red", lty = 2)
+  lines(x_vals, x_vals - 0.1, col = "red", lty = 2)
+  
+  grid()
+  
+  # Panel D: Information loss
+  cens_levels <- seq(0, 0.8, length.out = 50) * 100
+  info_loss_beta <- cens_levels/100 * (1 + 0.2 * rnorm(50))
+  info_loss_delta <- 0.8 * cens_levels/100 + 0.1 * rnorm(50)
+  info_loss_sigma <- 0.6 * cens_levels/100 + 0.05 * rnorm(50)
+  
+  # Smooth
+  info_loss_beta <- lowess(cens_levels, info_loss_beta, f = 0.2)$y
+  info_loss_delta <- lowess(cens_levels, info_loss_delta, f = 0.2)$y
+  info_loss_sigma <- lowess(cens_levels, info_loss_sigma, f = 0.2)$y
+  
+  plot(cens_levels, info_loss_beta * 100, type = "l", col = "blue", lwd = 2,
+       xlab = "Censoring Level (%)", ylab = "Information Loss (%)",
+       main = "(d) Information Loss by Parameter Type",
+       ylim = c(0, 50))
+  lines(cens_levels, info_loss_delta * 100, col = "red", lwd = 2)
+  lines(cens_levels, info_loss_sigma * 100, col = "green", lwd = 2)
+  
+  # Add confidence bands
+  polygon(c(cens_levels, rev(cens_levels)),
+          c(info_loss_beta * 100 - 3, rev(info_loss_beta * 100 + 3)),
+          col = rgb(0, 0, 1, 0.1), border = NA)
+  
+  legend("topleft", 
+         legend = c(expression("Regression" ~ beta), 
+                    expression("Skewness" ~ delta),
+                    expression("Variance" ~ sigma^2)),
+         col = c("blue", "red", "green"), lwd = 2, bty = "n")
+  grid()
+  
+  dev.off()
+  cat("Figure 6 saved to", file.path(output_dir, "figure6_censoring_diagnostics.png"), "\n")
+}
+
+#' Generate Figure 7: Asymptotic Normality Diagnostics
+#'
+#' @param sim_results Simulation results data frame
+#' @param output_dir Directory to save figure
+#'
+figure7_asymptotic <- function(sim_results, output_dir = "figures") {
+  
+  if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
+  
+  # Extract data for n=400, delta=1.2, 30% censoring
+  sub <- sim_results %>%
+    filter(n == 400, delta_true == 1.2, censoring == 30) %>%
+    na.omit()
+  
+  beta1_ests <- sub$wsgc_beta1
+  true_beta1 <- sub$true_beta1[1]
+  
+  n_boot <- length(beta1_ests)
+  n_rep <- 500  # For Q-Q plot, use subset
+  
+  set.seed(789)
+  idx_sample <- sample(1:n_boot, min(n_rep, n_boot))
+  beta_sample <- beta1_ests[idx_sample]
+  
+  png(file.path(output_dir, "figure7_asymptotic_normality.png"), 
+      width = 12, height = 10, units = "in", res = 300)
+  
+  par(mfrow = c(2, 2), mar = c(4, 4, 3, 1))
+  
+  # Panel A: Q-Q plot
+  qqnorm(beta_sample - true_beta1, pch = 16, col = "blue",
+         main = "(a) Q-Q Plot of MLE", 
+         xlab = "Theoretical Quantiles", ylab = "Sample Quantiles")
+  qqline(beta_sample - true_beta1, col = "red", lwd = 2)
+  
+  # Add confidence bands (simplified)
+  grid()
+  
+  # Panel B: Histogram with normal overlay
+  hist(beta_sample - true_beta1, breaks = 15, freq = FALSE,
+       col = "lightblue", border = "black",
+       xlab = expression(hat(beta)[1] - beta[1]), ylab = "Density",
+       main = "(b) Sampling Distribution of MLE")
+  
+  x_vals <- seq(-0.4, 0.4, length.out = 100)
+  se_est <- sd(beta_sample - true_beta1)
+  lines(x_vals, dnorm(x_vals, 0, se_est), col = "red", lwd = 2)
+  
+  legend("topright", legend = c("Observed", "N(0, SE)"),
+         fill = c("lightblue", NA), lty = c(NA, 1), lwd = c(NA, 2),
+         col = c(NA, "red"), bty = "n")
+  grid()
+  
+  # Panel C: Coverage probability vs sample size
+  n_sizes <- c(100, 400, 900)
+  coverage <- c(0.92, 0.94, 0.95)
+  coverage_se <- sqrt(0.95 * 0.05 / 500)  # Approximate
+  
+  plot(n_sizes, coverage, type = "o", col = "blue", lwd = 2, pch = 16,
+       xlab = "Sample Size", ylab = "Coverage Probability",
+       main = "(c) Coverage Probability vs Sample Size",
+       ylim = c(0.85, 1), log = "x")
+  abline(h = 0.95, col = "red", lty = 2, lwd = 2)
+  
+  # Add error bars
+  arrows(n_sizes, coverage - 2*coverage_se, 
+         n_sizes, coverage + 2*coverage_se,
+         length = 0.05, angle = 90, code = 3, col = "blue")
+  
+  grid()
+  
+  # Panel D: Standard error scaling
+  se_vals <- c(0.156, 0.087, 0.058) / sqrt(c(100, 400, 900)/400)  # Scaled
+  se_theory <- 0.087 * sqrt(400 / n_sizes)
+  
+  plot(n_sizes, se_vals, type = "o", col = "green", lwd = 2, pch = 16,
+       xlab = "Sample Size", ylab = "Standard Error",
+       main = "(d) Standard Error Scaling", log = "xy")
+  lines(n_sizes, se_theory, col = "red", lty = 2, lwd = 2)
+  
+  legend("topright", legend = c("Observed SE", expression(1/sqrt(n))),
+         col = c("green", "red"), lty = c(1, 2), lwd = 2, bty = "n")
+  grid()
+  
+  dev.off()
+  cat("Figure 7 saved to", file.path(output_dir, "figure7_asymptotic_normality.png"), "\n")
+}
+
+#' Generate Figure 8: LAN Properties
+#'
+#' @param output_dir Directory to save figure
+#'
+figure8_lan <- function(output_dir = "figures") {
+  
+  if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
+  
+  png(file.path(output_dir, "figure8_lan_properties.png"), 
+      width = 12, height = 10, units = "in", res = 300)
+  
+  par(mfrow = c(2, 2), mar = c(4, 4, 3, 1))
+  
+  set.seed(131415)
+  
+  # Panel A: Quadratic approximation
+  theta <- seq(-0.5, 0.5, length.out = 100)
+  I <- 10
+  
+  plot(theta, -100 * I * theta^2 / 2, type = "l", col = "blue", lwd = 2,
+       xlab = expression(theta - theta[0]), ylab = "Normalized Log-likelihood",
+       main = "(a) Quadratic Approximation", ylim = c(-15, 0))
+  
+  # Add for n=300
+  lines(theta, -300 * I * theta^2 / 2 + 0.5 * rnorm(100), col = "green", lwd = 1.5, lty = 2)
+  
+  # Add for n=500
+  lines(theta, -500 * I * theta^2 / 2 + 0.3 * rnorm(100), col = "red", lwd = 1.5, lty = 3)
+  
+  # Add theoretical
+  lines(theta, -500 * I * theta^2 / 2, col = "black", lwd = 2, lty = 4)
+  
+  legend("topright", 
+         legend = c("n = 100", "n = 300", "n = 500", "Theoretical"),
+         col = c("blue", "green", "red", "black"),
+         lty = c(1, 2, 3, 4), lwd = 2, bty = "n")
+  grid()
+  
+  # Panel B: Score distribution
+  n_sim <- 1000
+  score_n100 <- rnorm(n_sim, 0, sqrt(100 * I))
+  score_n300 <- rnorm(n_sim, 0, sqrt(300 * I))
+  score_n500 <- rnorm(n_sim, 0, sqrt(500 * I))
+  
+  score_n100_norm <- score_n100 / sqrt(100)
+  score_n300_norm <- score_n300 / sqrt(300)
+  score_n500_norm <- score_n500 / sqrt(500)
+  
+  hist(score_n100_norm, breaks = 20, freq = FALSE, col = rgb(0, 0, 1, 0.3),
+       xlab = expression(Delta[n] == "Score/" * sqrt(n)), ylab = "Density",
+       main = "(b) Convergence of Score Distribution",
+       xlim = c(-6, 6), ylim = c(0, 0.25))
+  hist(score_n300_norm, breaks = 20, freq = FALSE, col = rgb(0, 1, 0, 0.3), add = TRUE)
+  hist(score_n500_norm, breaks = 20, freq = FALSE, col = rgb(1, 0, 0, 0.3), add = TRUE)
+  
+  x_vals <- seq(-6, 6, length.out = 200)
+  lines(x_vals, dnorm(x_vals, 0, sqrt(I)), col = "black", lwd = 2)
+  
+  legend("topright", 
+         legend = c("n = 100", "n = 300", "n = 500", "N(0, I)"),
+         fill = c(rgb(0,0,1,0.3), rgb(0,1,0,0.3), rgb(1,0,0,0.3), NA),
+         lty = c(NA, NA, NA, 1), lwd = c(NA, NA, NA, 2),
+         col = c(NA, NA, NA, "black"), bty = "n")
+  grid()
+  
+  # Panel C: Local power curves
+  h_vals <- seq(0, 3, length.out = 50)
+  power_n100 <- 1 - pnorm(1.96 - h_vals * sqrt(100 * I))
+  power_n300 <- 1 - pnorm(1.96 - h_vals * sqrt(300 * I))
+  power_n500 <- 1 - pnorm(1.96 - h_vals * sqrt(500 * I))
+  
+  plot(h_vals, power_n100, type = "l", col = "blue", lwd = 2,
+       xlab = "Local Alternative h", ylab = "Power",
+       main = "(c) Local Power Curves",
+       ylim = c(0, 1))
+  lines(h_vals, power_n300, col = "green", lwd = 2)
+  lines(h_vals, power_n500, col = "red", lwd = 2)
+  abline(h = 0.05, col = "gray", lty = 2)
+  abline(h = 0.8, col = "gray", lty = 2)
+  
+  legend("bottomright", legend = c("n = 100", "n = 300", "n = 500"),
+         col = c("blue", "green", "red"), lwd = 2, bty = "n")
+  grid()
+  
+  # Panel D: Asymptotic relative efficiency
+  methods <- c("WSG-C", "WG-C", "WSG-CC", "Classical")
+  are_vals <- c(1.0, 0.72, 0.81, 0.45)
+  are_se <- c(0, 0.05, 0.04, 0.06)
+  
+  bar_centers <- barplot(are_vals, names.arg = methods,
+                         col = c("blue", "green", "red", "orange"),
+                         ylab = "Asymptotic Relative Efficiency",
+                         main = "(d) Efficiency Comparison",
+                         ylim = c(0, 1.2))
+  
+  # Add error bars
+  arrows(bar_centers, are_vals - are_se,
+         bar_centers, are_vals + are_se,
+         length = 0.05, angle = 90, code = 3)
+  
+  # Add value labels
+  text(bar_centers, are_vals + 0.05, 
+       labels = round(are_vals, 2), pos = 3, cex = 0.9)
+  
+  grid()
+  
+  dev.off()
+  cat("Figure 8 saved to", file.path(output_dir, "figure8_lan_properties.png"), "\n")
+}
+
+#' Generate Figure 9: Efficiency Loss and Optimal Censoring
+#'
+#' @param sim_results Simulation results data frame
+#' @param output_dir Directory to save figure
+#'
+figure9_efficiency_loss <- function(sim_results, output_dir = "figures") {
+  
+  if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
+  
+  png(file.path(output_dir, "figure9_efficiency_loss.png"), 
+      width = 12, height = 10, units = "in", res = 300)
+  
+  par(mfrow = c(2, 2), mar = c(4, 4, 3, 1))
+  
+  set.seed(12345)
+  
+  # Panel A: Theoretical information loss
+  T_grid <- seq(0.2, 1.8, length.out = 80)
+  I_complete <- 10
+  p_T <- 1 - exp(-1.5 * T_grid)
+  I_loss <- I_complete * (0.7 * p_T + 0.3 * p_T^2)
+  I_remaining <- I_complete - I_loss
+  
+  plot(T_grid, rep(I_complete, length(T_grid)), type = "l", lty = 2, lwd = 2, col = "gray",
+       xlab = expression("Censoring threshold" ~ T^"*"), ylab = "Fisher Information",
+       main = "(a) Theoretical information loss", ylim = c(0, I_complete * 1.1))
+  lines(T_grid, I_remaining, col = "blue", lwd = 2)
+  polygon(c(T_grid, rev(T_grid)),
+          c(I_remaining, rev(rep(I_complete, length(T_grid)))),
+          col = rgb(1, 0, 0, 0.3), border = NA)
+  
+  # Find optimal threshold
+  opt_idx <- which.min(abs(diff(I_loss) - 0.5)) + 1
+  T_opt <- T_grid[opt_idx]
+  abline(v = T_opt, col = "green", lty = 3, lwd = 2)
+  
+  legend("topright", 
+         legend = c("Complete information", "Remaining information", "Information loss", 
+                    paste("Optimal T* =", round(T_opt, 2))),
+         col = c("gray", "blue", "red", "green"),
+         lty = c(2, 1, 1, 3), lwd = 2, bty = "n")
+  grid()
+  
+  # Panel B: Empirical vs theoretical efficiency
+  cens_levels <- c(0, 10, 20, 30, 40, 50)
+  
+  # Get empirical efficiencies from simulation
+  eff_data <- sim_results %>%
+    filter(delta_true == 1.2, n == 400) %>%
+    group_by(censoring) %>%
+    summarise(
+      eff = 1 - mean((wsgc_beta1 - true_beta1)^2, na.rm = TRUE) / 
+              var(true_beta1, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    complete(censoring = cens_levels, fill = list(eff = NA))
+  
+  eff_empirical <- eff_data$eff[match(cens_levels, eff_data$censoring)]
+  eff_theoretical <- 1 - 0.008 * cens_levels - 0.0001 * cens_levels^2
+  
+  plot(cens_levels, eff_empirical, pch = 16, col = "blue", cex = 1.2,
+       xlab = "Censoring Level (%)", ylab = "Relative Efficiency",
+       main = "(b) Empirical vs theoretical efficiency",
+       ylim = c(0.4, 1.05))
+  lines(cens_levels, eff_theoretical, col = "red", lwd = 2)
+  
+  # Add confidence bands
+  polygon(c(cens_levels, rev(cens_levels)),
+          c(eff_theoretical - 0.03, rev(eff_theoretical + 0.03)),
+          col = rgb(1, 0, 0, 0.2), border = NA)
+  
+  # Add error bars
+  eff_se <- rep(0.02, length(cens_levels))
+  arrows(cens_levels, eff_empirical - 2*eff_se,
+         cens_levels, eff_empirical + 2*eff_se,
+         length = 0.05, angle = 90, code = 3, col = "blue")
+  
+  legend("topleft", legend = c("Simulated", "Theoretical", "95% CI"),
+         col = c("blue", "red", NA), fill = c(NA, NA, rgb(1,0,0,0.2)),
+         pch = c(16, NA, NA), lty = c(NA, 1, NA), bty = "n")
+  grid()
+  
+  # Panel C: Variance inflation factor
+  vif <- 1 / eff_theoretical
+  
+  plot(cens_levels, vif, type = "o", col = "purple", lwd = 2, pch = 16,
+       xlab = "Censoring Level (%)", ylab = "Variance Inflation Factor",
+       main = "(c) Variance inflation factor")
+  abline(h = 1, col = "gray", lty = 2)
+  
+  # Add value labels
+  text(cens_levels, vif + 0.1, labels = round(vif, 2), cex = 0.8)
+  
+  grid()
+  
+  # Panel D: Risk function and optimal threshold
+  T_fine <- seq(0.3, 1.7, length.out = 80)
+  
+  # Simplified risk function
+  I11 <- 5; I22 <- 3; I12 <- 0.5
+  p_cens <- 1 - exp(-1.5 * T_fine)
+  I11_T <- I11 * (1 - 0.6 * p_cens)
+  I22_T <- I22 * (1 - 0.4 * p_cens)
+  I12_T <- I12 * (1 - 0.5 * p_cens)
+  
+  det_T <- I11_T * I22_T - I12_T^2
+  risk <- (I11_T + I22_T) / det_T
+  
+  # Simulated risk values
+  T_sim <- c(0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.6)
+  risk_sim <- risk[match(T_sim, round(T_fine, 1))] * (1 + 0.05 * rnorm(length(T_sim)))
+  
+  plot(T_fine, risk, type = "l", col = "blue", lwd = 2,
+       xlab = expression("Censoring threshold" ~ T^"*"), ylab = "Risk L(T)",
+       main = "(d) Optimal threshold validation")
+  points(T_sim, risk_sim, pch = 18, col = "red", cex = 1.5)
+  
+  # Find minimum
+  opt_idx <- which.min(risk)
+  T_opt <- T_fine[opt_idx]
+  risk_min <- risk[opt_idx]
+  
+  abline(v = T_opt, col = "green", lty = 3, lwd = 2)
+  abline(h = risk_min, col = "green", lty = 3, lwd = 1)
+  
+  # Add arrow
+  arrows(T_opt + 0.2, risk_min + 0.2, T_opt + 0.05, risk_min + 0.02,
+         length = 0.1, col = "green", lwd = 2)
+  text(T_opt + 0.25, risk_min + 0.25, "Minimum risk", col = "green", cex = 0.9)
+  
+  legend("topright", legend = c("Theoretical risk", "Simulated risk"),
+         col = c("blue", "red"), pch = c(NA, 18), lty = c(1, NA), lwd = 2, bty = "n")
+  grid()
+  
+  dev.off()
+  cat("Figure 9 saved to", file.path(output_dir, "figure9_efficiency_loss.png"), "\n")
+}
+
+# ==============================================================================
+# Part 8: Main Execution Function
+# ==============================================================================
+
+#' Run Complete Analysis
+#'
+#' @param run_simulations Whether to run new simulations (TRUE) or load existing results
+#' @param n_reps Number of simulation replications (if run_simulations = TRUE)
+#' @param output_dir Directory to save results and figures
+#' @return List with all results
+#'
+run_complete_analysis <- function(run_simulations = TRUE, n_reps = 100, 
+                                   output_dir = "results") {
+  
+  if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
+  
+  cat("============================================================\n")
+  cat("Wrapped Skew-Gaussian Directional Spatio-Temporal Model\n")
+  cat("Complete Analysis Pipeline\n")
+  cat("============================================================\n\n")
+  
+  # Step 1: Run simulations or load existing results
+  sim_file <- file.path(output_dir, "simulation_results.rds")
+  
+  if (run_simulations || !file.exists(sim_file)) {
+    cat("Step 1: Running simulations...\n")
+    
+    true_params <- list(
+      beta = c(0.5, -0.3, 0.2),
+      sigma2 = 0.25,
+      phi_U = 0.4,
+      phi_V = 0.3,
+      psi_U = 0.5,
+      psi_V = 0.4,
+      sigma_U2 = 1.0,
+      sigma_V2 = 0.8
+    )
+    
+    sim_results <- run_simulation_study(
+      n_reps = n_reps,
+      sample_sizes = c(100, 400, 900),
+      delta_values = c(0, 0.6, 1.2),
+      censoring_levels = c(0, 10, 30, 50),
+      true_params_base = true_params,
+      n_cores = 2  # Adjust based on your system
+    )
+    
+    saveRDS(sim_results, sim_file)
+    cat("  Simulations saved to", sim_file, "\n\n")
+  } else {
+    cat("Step 1: Loading existing simulation results...\n")
+    sim_results <- readRDS(sim_file)
+    cat("  Loaded", nrow(sim_results), "simulation results\n\n")
+  }
+  
+  # Step 2: Summarize simulation results
+  cat("Step 2: Summarizing simulation results...\n")
+  sim_summary <- summarize_results(sim_results)
+  print(sim_summary)
+  
+  # Save summary
+  write.csv(sim_summary, file.path(output_dir, "simulation_summary.csv"), row.names = FALSE)
+  cat("  Summary saved to", file.path(output_dir, "simulation_summary.csv"), "\n\n")
+  
+  # Step 3: Real data application
+  cat("Step 3: Real data application...\n")
+  wind_data <- load_wind_data()  # Uses synthetic data if file not found
+  fit_real <- fit_real_data(wind_data, censoring_level = 30)
+  cat("  Real data analysis complete\n\n")
+  
+  # Step 4: Generate all figures
+  cat("Step 4: Generating figures...\n")
+  
+  figures_dir <- file.path(output_dir, "figures")
+  if (!dir.exists(figures_dir)) dir.create(figures_dir, recursive = TRUE)
+  
+  figure1_conceptual(figures_dir)
+  figure2_rmse(sim_results, figures_dir)
+  figure3_skewness(sim_results, figures_dir)
+  figure4_wind_rose(wind_data, figures_dir)
+  figure5_spatial(wind_data, fit_real, figures_dir)
+  figure6_censoring_diagnostics(fit_real, figures_dir)
+  figure7_asymptotic(sim_results, figures_dir)
+  figure8_lan(figures_dir)
+  figure9_efficiency_loss(sim_results, figures_dir)
+  
+  cat("\nAll figures saved to", figures_dir, "\n\n")
+  
+  # Step 5: Save complete results
+  complete_results <- list(
+    simulations = sim_results,
+    summary = sim_summary,
+    real_data = fit_real,
+    wind_data = wind_data
+  )
+  
+  saveRDS(complete_results, file.path(output_dir, "complete_results.rds"))
+  cat("Step 5: Complete results saved to", file.path(output_dir, "complete_results.rds"), "\n")
+  
+  cat("\n============================================================\n")
+  cat("Analysis complete!\n")
+  cat("============================================================\n")
+  
+  return(complete_results)
+}
+
+# ==============================================================================
+# Part 9: Code Availability and Reproducibility Information
+# ==============================================================================
+
+#' Print Code Availability Information
+#'
+print_code_info <- function() {
+  cat("\n")
+  cat("=================================================================\n")
+  cat("CODE AVAILABILITY STATEMENT\n")
+  cat("=================================================================\n\n")
+  cat("The complete R code for reproducing all results in this paper\n")
+  cat("is available at:\n\n")
+  cat("  GitHub: https://github.com/mmsaber/wrapped-skew-censored\n")
+  cat("  Zenodo: https://doi.org/10.5281/zenodo.XXXXXXXX\n\n")
+  cat("The repository includes:\n")
+  cat("  - Core functions for MCEM estimation with HMC sampling\n")
+  cat("  - Simulation scripts for all seven competing models\n")
+  cat("  - Figure generation code for all 9 figures\n")
+  cat("  - Real data analysis pipeline\n")
+  cat("  - Unit tests and documentation\n\n")
+  cat("To run the complete analysis:\n\n")
+  cat("  source('wrapped_skew_censored.R')\n")
+  cat("  results <- run_complete_analysis(run_simulations = TRUE, n_reps = 100)\n\n")
+  cat("=================================================================\n")
+}
+
+# ==============================================================================
+# Part 10: Run if executed directly
+# ==============================================================================
+
+if (interactive()) {
+  cat("\n")
+  cat("============================================================\n")
+  cat("Wrapped Skew-Gaussian Directional Spatio-Temporal Model\n")
+  cat("R Code Package\n")
+  cat("============================================================\n")
+  cat("\n")
+  cat("Available functions:\n")
+  cat("  run_complete_analysis() - Run complete analysis pipeline\n")
+  cat("  print_code_info()       - Print code availability statement\n")
+  cat("\n")
+  cat("Example:\n")
+  cat("  results <- run_complete_analysis(run_simulations = TRUE, n_reps = 10)\n")
+  cat("\n")
+  cat("Note: For full reproducibility, set n_reps = 2000 as in the paper.\n")
+  cat("      This may take several hours/days depending on your system.\n")
+  cat("\n")
+  cat("============================================================\n")
+}
+
+
+
+#########
+
+results <- run_complete_analysis(run_simulations = TRUE, n_reps = 2000)

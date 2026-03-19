@@ -1,0 +1,158 @@
+# History files
+.Rhistory
+.Rapp.history
+.RData
+.RData.Tmp
+.Ruserdata
+
+# Session Data files
+.RData
+.RData.Tmp
+
+# Output files from R CMD build
+/*.tar.gz
+/*.Rcheck/
+
+# RStudio files
+.Rproj.user/
+.Rproj.user/
+*.Rproj
+*.Rproj.user
+.Rproj.user
+.Rhistory
+.RData
+
+# produced vignettes
+vignettes/*.html
+vignettes/*.pdf
+inst/doc/
+
+# OAuth2 token, for safety
+.httr-oauth
+
+# knitr and R markdown default cache directories
+*_cache/
+/cache/
+/cache/
+cache/
+
+# Temporary files
+*~
+~$*
+*.log
+*.aux
+*.bbl
+*.blg
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.out
+*.toc
+
+# LaTeX auxiliary files
+*.aux
+*.log
+*.out
+*.toc
+*.bbl
+*.blg
+*.synctex.gz
+*.fdb_latexmk
+*.fls
+*.xdv
+
+# Data files (large, generated, or sensitive)
+*.csv
+*.xlsx
+*.xls
+*.rds
+*.Rds
+*.rda
+*.Rda
+*.RData
+*.Rdata
+*.feather
+*.parquet
+*.h5
+*.hdf5
+*.nc
+*.netcdf
+
+# But NOT if they are in data/ and are meant to be shared
+!data/example*.csv
+!data/synthetic*.rds
+
+# Figures (generated, not source)
+*.png
+*.jpg
+*.jpeg
+*.pdf
+*.eps
+*.tiff
+*.bmp
+*.svg
+
+# But NOT if they are source figures
+!figures_source/
+!*.R
+
+# Python virtual environment (if any)
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+__pycache__/
+*.pyc
+
+# Compiled files
+*.o
+*.so
+*.dll
+
+# OS files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Project-specific
+results/
+output/
+*.html
+*.docx
+*.tex~
+
+# Large simulation results (optional - keep if you want to regenerate)
+# sim_results_large.rds
+# sim_results_complete.rds
+
+# Personal notes
+NOTES.md
+TODOs.md
+scratch/
+sandbox/
+test/
+temp/
+tmp/
+
+# R package specific (if you develop a package)
+Meta/
+man/
+NAMESPACE
+DESCRIPTION
+.Rbuildignore
+inst/doc
+vignettes/*.R
+vignettes/*.Rnw
+vignettes/*.Rmd
+vignettes/*.html
+vignettes/*.pdf
+docs/
+revdep/
+CRAN-RELEASE
+^.*\.Rproj$
+^\.Rproj\.user$
